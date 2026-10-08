@@ -17,6 +17,11 @@ public sealed class TrayAppContext : ApplicationContext
     private const int AnchorTolerance = 8;
 
     private readonly string _desktopPath;
+
+    // エクスプローラーのデスクトップは「自分のデスクトップ」と「パブリックのデスクトップ」
+    // (全ユーザー共通のショートカット置き場)を合わせて表示しているので、一覧も両方から作る。
+    private readonly string[] _desktopFolders;
+
     private readonly NotifyIcon _notifyIcon;
     private readonly ContextMenuStrip _menu;
     private readonly ContextMenuStrip _managementMenu;
@@ -47,6 +52,14 @@ public sealed class TrayAppContext : ApplicationContext
     public TrayAppContext()
     {
         _desktopPath = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        _desktopFolders = new[]
+            {
+                _desktopPath,
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory),
+            }
+            .Where(path => !string.IsNullOrEmpty(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
 
         _searchBox = CreateSearchBox();
 
@@ -476,7 +489,7 @@ public sealed class TrayAppContext : ApplicationContext
         _menu.SuspendLayout();
         try
         {
-            PopulateItems(_menu.Items, _desktopPath, filter: SearchQuery.Create(_searchBox.Text));
+            PopulateItems(_menu.Items, _desktopFolders, filter: SearchQuery.Create(_searchBox.Text));
         }
         finally
         {
@@ -543,34 +556,51 @@ public sealed class TrayAppContext : ApplicationContext
         _managementMenu.Items.Add(new ToolStripMenuItem("終了", null, (_, _) => ExitApp()));
     }
 
+    /// <param name="folderPaths">
+    /// 一覧にまとめて表示するフォルダー。デスクトップ直下は自分用とパブリックの2つ、
+    /// サブフォルダーは1つだけを渡す。
+    /// </param>
     /// <param name="filter">
     /// null 以外を渡すと名前が一致する項目だけを表示する(先頭一致を部分一致より前に並べる)。
     /// サブメニューは絞り込みの対象外なので常に null で呼ぶ。
     /// </param>
-    private void PopulateItems(ToolStripItemCollection collection, string folderPath, bool addOpenHeader = false,
-        SearchQuery? filter = null)
+    private void PopulateItems(ToolStripItemCollection collection, IReadOnlyList<string> folderPaths,
+        bool addOpenHeader = false, SearchQuery? filter = null)
     {
         if (addOpenHeader)
         {
-            collection.Add(new ToolStripMenuItem("このフォルダーを開く", null, (_, _) => OpenInExplorer(folderPath))
+            collection.Add(new ToolStripMenuItem("このフォルダーを開く", null, (_, _) => OpenInExplorer(folderPaths[0]))
             {
                 Font = new Font(_menu.Font, FontStyle.Bold),
             });
             collection.Add(new ToolStripSeparator());
         }
 
-        IEnumerable<string> dirs;
-        IEnumerable<string> files;
-        try
+        var allDirs = new List<string>();
+        var allFiles = new List<string>();
+        bool anyReadable = false;
+        foreach (var folderPath in folderPaths)
         {
-            dirs = OrderForDisplay(Directory.EnumerateDirectories(folderPath), filter);
-            files = OrderForDisplay(Directory.EnumerateFiles(folderPath), filter);
+            try
+            {
+                allDirs.AddRange(Directory.EnumerateDirectories(folderPath).Where(IsVisible));
+                allFiles.AddRange(Directory.EnumerateFiles(folderPath).Where(IsVisible));
+                anyReadable = true;
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                // パブリックのデスクトップが読めない環境でも、自分のデスクトップは表示したい。
+            }
         }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+
+        if (!anyReadable)
         {
             collection.Add(new ToolStripMenuItem("(アクセスできません)") { Enabled = false });
             return;
         }
+
+        var dirs = OrderForDisplay(allDirs, filter);
+        var files = OrderForDisplay(allFiles, filter);
 
         int count = 0;
         bool truncated = false;
@@ -588,7 +618,7 @@ public sealed class TrayAppContext : ApplicationContext
             item.DropDownOpening += (_, _) =>
             {
                 DisposeItems(item.DropDownItems);
-                PopulateItems(item.DropDownItems, dir, addOpenHeader: true);
+                PopulateItems(item.DropDownItems, [dir], addOpenHeader: true);
             };
             collection.Add(item);
 
@@ -622,6 +652,21 @@ public sealed class TrayAppContext : ApplicationContext
         else if (count == 0)
         {
             collection.Add(new ToolStripMenuItem(filter is null ? "(空です)" : "(該当なし)") { Enabled = false });
+        }
+    }
+
+    // desktop.ini のような「隠し+システム」の項目はエクスプローラーでも通常は見えないので出さない。
+    // 両方のデスクトップに desktop.ini があるため、そのままだと同じ名前が2つ並んでしまう。
+    private static bool IsVisible(string path)
+    {
+        try
+        {
+            const FileAttributes hiddenSystem = FileAttributes.Hidden | FileAttributes.System;
+            return (File.GetAttributes(path) & hiddenSystem) != hiddenSystem;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            return true;
         }
     }
 
