@@ -744,8 +744,13 @@ public sealed class TrayAppContext : ApplicationContext
         try
         {
             // 移動(Move)は許可しない。ドロップ先によってはデスクトップから元のファイルが消えてしまうため。
-            var data = new DataObject(DataFormats.FileDrop, new[] { path });
-            item.DoDragDrop(data, DragDropEffects.Copy | DragDropEffects.Link);
+            const DragDropEffects allowedEffects = DragDropEffects.Copy | DragDropEffects.Link;
+            var hwnd = (item.Owner ?? _menu).Handle;
+            if (!ShellDragDrop.TryDoDragDrop(path, hwnd, allowedEffects))
+            {
+                var data = new DataObject(DataFormats.FileDrop, new[] { path });
+                item.DoDragDrop(data, allowedEffects);
+            }
         }
         finally
         {
