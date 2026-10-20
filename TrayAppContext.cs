@@ -741,23 +741,20 @@ public sealed class TrayAppContext : ApplicationContext
         _suppressClickFor = item;
         _isDragging = true;
 
-        DragDropEffects result;
         try
         {
             // 移動(Move)は許可しない。ドロップ先によってはデスクトップから元のファイルが消えてしまうため。
             var data = new DataObject(DataFormats.FileDrop, new[] { path });
-            result = item.DoDragDrop(data, DragDropEffects.Copy | DragDropEffects.Link);
+            item.DoDragDrop(data, DragDropEffects.Copy | DragDropEffects.Link);
         }
         finally
         {
             _isDragging = false;
         }
 
-        // ドロップできたらメニューを閉じる。取り消した場合は続けて選べるよう開いたままにする。
-        if (result != DragDropEffects.None)
-        {
-            CloseMenuChain(item);
-        }
+        // ドラッグを取り消した場合も閉じる。ドラッグ中に閉じるのを止めていたため、
+        // 開いたままにするとEscや外側クリックで閉じられない状態になりうる。
+        CloseMenuChain(item);
 
         _menu.BeginInvoke(() => _suppressClickFor = null);
     }
