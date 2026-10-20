@@ -49,6 +49,16 @@ public sealed class TrayAppContext : ApplicationContext
     private bool _keepBottomFixed;
     private int _anchorBottom;
 
+    // ドラッグ開始の判定に使う、左ボタンを押した項目と位置(画面座標)。
+    private ToolStripItem? _leftPressedItem;
+    private Point _leftPressPoint;
+
+    // ドラッグ中はメニューが勝手に閉じないようにする。
+    private bool _isDragging;
+
+    // 右クリックやドラッグのあとに Click が来ても、ファイルを開かないようにするための目印。
+    private ToolStripItem? _suppressClickFor;
+
     public TrayAppContext()
     {
         _desktopPath = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
@@ -71,6 +81,7 @@ public sealed class TrayAppContext : ApplicationContext
             RebuildMenu();
         };
         _menu.Opened += (_, _) => OnMenuOpened();
+        _menu.Closing += CancelClosingWhileDragging;
 
         // 右クリック: アプリの管理メニュー(スタートアップ登録/終了)
         _managementMenu = new ContextMenuStrip();
@@ -620,6 +631,8 @@ public sealed class TrayAppContext : ApplicationContext
                 DisposeItems(item.DropDownItems);
                 PopulateItems(item.DropDownItems, [dir], addOpenHeader: true);
             };
+            item.DropDown.Closing += CancelClosingWhileDragging;
+            AttachShellInteractions(item, dir);
             collection.Add(item);
 
             if (filter is not null)
@@ -636,7 +649,14 @@ public sealed class TrayAppContext : ApplicationContext
             {
                 Image = ShellIcon.GetIcon(file, isDirectory: false),
             };
-            item.Click += (_, _) => LaunchFile(file);
+            item.Click += (_, _) =>
+            {
+                if (_suppressClickFor != item)
+                {
+                    LaunchFile(file);
+                }
+            };
+            AttachShellInteractions(item, file);
             collection.Add(item);
 
             if (filter is not null)
@@ -652,6 +672,119 @@ public sealed class TrayAppContext : ApplicationContext
         else if (count == 0)
         {
             collection.Add(new ToolStripMenuItem(filter is null ? "(空です)" : "(該当なし)") { Enabled = false });
+        }
+    }
+
+    // ----- ドラッグ&ドロップ / 右クリック ----------------------------------
+
+    // エクスプローラーと同じように、項目を他のウインドウへドラッグしたり、
+    // 右クリックでシェルのメニュー(プロパティ等)を開いたりできるようにする。
+    private void AttachShellInteractions(ToolStripMenuItem item, string path)
+    {
+        item.MouseDown += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                _leftPressedItem = item;
+                _leftPressPoint = Cursor.Position;
+                _suppressClickFor = null;
+            }
+            else if (e.Button == MouseButtons.Right)
+            {
+                // ToolStrip は右ボタンでも項目をクリック扱いにするため、ファイルが開かないよう止める。
+                // MouseUp と Click のどちらが先に来ても効くように、押した時点で立てておく。
+                _leftPressedItem = null;
+                _suppressClickFor = item;
+            }
+        };
+
+        item.MouseMove += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Left || _leftPressedItem != item || _isDragging)
+            {
+                return;
+            }
+
+            var dragSize = SystemInformation.DragSize;
+            var dragStartArea = new Rectangle(
+                _leftPressPoint.X - dragSize.Width / 2, _leftPressPoint.Y - dragSize.Height / 2,
+                dragSize.Width, dragSize.Height);
+            if (!dragStartArea.Contains(Cursor.Position))
+            {
+                StartDrag(item, path);
+            }
+        };
+
+        item.MouseUp += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Right)
+            {
+                return;
+            }
+
+            var point = Cursor.Position;
+
+            // ToolStrip のメニューを開いたままシェルのメニューを出すと、
+            // ToolStrip 側のメッセージ処理にクリックやキー入力を横取りされる。先に閉じてから出す。
+            _menu.BeginInvoke(() =>
+            {
+                _suppressClickFor = null;
+                CloseMenuChain(item);
+                ShellContextMenu.Show(path, point);
+            });
+        };
+    }
+
+    private void StartDrag(ToolStripItem item, string path)
+    {
+        _leftPressedItem = null;
+        _suppressClickFor = item;
+        _isDragging = true;
+
+        DragDropEffects result;
+        try
+        {
+            // 移動(Move)は許可しない。ドロップ先によってはデスクトップから元のファイルが消えてしまうため。
+            var data = new DataObject(DataFormats.FileDrop, new[] { path });
+            result = item.DoDragDrop(data, DragDropEffects.Copy | DragDropEffects.Link);
+        }
+        finally
+        {
+            _isDragging = false;
+        }
+
+        // ドロップできたらメニューを閉じる。取り消した場合は続けて選べるよう開いたままにする。
+        if (result != DragDropEffects.None)
+        {
+            CloseMenuChain(item);
+        }
+
+        _menu.BeginInvoke(() => _suppressClickFor = null);
+    }
+
+    private void CancelClosingWhileDragging(object? sender, ToolStripDropDownClosingEventArgs e)
+    {
+        if (_isDragging)
+        {
+            e.Cancel = true;
+        }
+    }
+
+    // サブメニュー内の項目でも、そこから最上位のメニューまでをまとめて閉じる。
+    private static void CloseMenuChain(ToolStripItem item)
+    {
+        // フォルダーの項目は押した時点で自分のサブメニューが開いていることがあるので、それも閉じる。
+        if (item is ToolStripDropDownItem { DropDown.Visible: true } folderItem)
+        {
+            folderItem.DropDown.Close(ToolStripDropDownCloseReason.ItemClicked);
+        }
+
+        var dropDown = item.Owner as ToolStripDropDown;
+        while (dropDown is not null)
+        {
+            var ownerItem = dropDown.OwnerItem;
+            dropDown.Close(ToolStripDropDownCloseReason.ItemClicked);
+            dropDown = ownerItem?.Owner as ToolStripDropDown;
         }
     }
 
